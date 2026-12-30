@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Package the app as a minified .xdc (zip) file for sharing in Delta Chat.
 # Supports two modes:
-#   1. Default: stage from project root (index.html) while respecting IGNORE_LIST
-#   2. --from-dist / -d : package the already-built contents of dist/ (after pnpm build)
+#   1. Default: run `pnpm build`, then package the contents of dist/
+#   2. --from-dist / -d : package the already-built contents of dist/ (skip the build)
 set -euo pipefail
 
 # ==============================================================================
@@ -80,14 +80,14 @@ Usage:
 
 Options:
   -m, --minify     Enable minification for HTML, CSS, JS, and JSON files.
-  -d, --from-dist  Package from the dist/ directory (use after "pnpm build").
+  -d, --from-dist  Package the existing dist/ directory (skip "pnpm build").
   -v, --verbose    Verbose mode: prints detailed file staging and processing logs.
   -h, --help       Show this help message and exit.
 
 Examples:
-  ./make-xdc.sh                          Fast packaging (unminified) at temp/app.xdc
-  ./make-xdc.sh build.xdc --minify       Package with minification at build.xdc
-  ./make-xdc.sh -d -m                    Package minified build from dist/
+  ./make-xdc.sh                          Build with pnpm and package at temp/app.xdc
+  ./make-xdc.sh build.xdc --minify       Build and package with minification at build.xdc
+  ./make-xdc.sh -d -m                    Package minified existing dist/ build
   ./make-xdc.sh app.xdc -d -m -v         Minified dist packaging with verbose logs
 HELP_EOF
       exit 0
@@ -112,46 +112,51 @@ rm -f "$ABS_OUT"
 
 if [ "$FROM_DIST" = true ]; then
   # ------------------------------------------------------------------
-  # Mode: package from existing dist/ (after pnpm / npm / vite build)
+  # Mode: package from existing dist/ (skip the build)
   # ------------------------------------------------------------------
   if [ ! -d "dist" ] || [ ! -f "dist/index.html" ]; then
     echo "Error: --from-dist requested but dist/index.html not found." >&2
-    echo "Run 'pnpm build' (or equivalent) first." >&2
+    echo "Run 'pnpm build' first." >&2
     exit 1
   fi
-
-  [ "$VERBOSE" = true ] && echo "==> Staging files from dist/..."
-  # Copy everything from dist/ into staging (no IGNORE_LIST needed)
-  cp -r dist/. "$SRC_DIR/"
-
-  # Also pull in root-level files that must live next to index.html in the .xdc
-  # (manifest.toml, icon.png / icon.jpg) if they were not emitted by the build.
-  for extra in manifest.toml icon.png icon.jpg; do
-    if [ -f "$extra" ] && [ ! -f "$SRC_DIR/$extra" ]; then
-      [ "$VERBOSE" = true ] && echo "  + $extra (from project root)"
-      cp "$extra" "$SRC_DIR/"
-    fi
-  done
 else
   # ------------------------------------------------------------------
-  # Mode: classic root packaging with IGNORE_LIST
+  # Mode: build the project with pnpm, then package dist/
   # ------------------------------------------------------------------
-  [ "$VERBOSE" = true ] && echo "==> Staging files from $PROJECT_ROOT..."
-  for item in * .[^.]*; do
-    [ -e "$item" ] || continue
-    skip=false
-    for ex in "${IGNORE_LIST[@]}"; do
-      if [[ "$item" == $ex ]]; then
-        skip=true
-        break
-      fi
-    done
-    if [ "$skip" = false ]; then
-      [ "$VERBOSE" = true ] && echo "  + $item"
-      cp -r "$item" "$SRC_DIR/"
-    fi
-  done
+  echo "==> Building project with pnpm build..."
+  pnpm build
+  if [ ! -d "dist" ] || [ ! -f "dist/index.html" ]; then
+    echo "Error: build finished but dist/index.html not found." >&2
+    exit 1
+  fi
 fi
+
+[ "$VERBOSE" = true ] && echo "==> Staging files from dist/..."
+# Copy everything from dist/ into staging
+cp -r dist/. "$SRC_DIR/"
+
+# Also pull in root-level files that must live next to index.html in the .xdc
+# (manifest.toml, icon.png / icon.jpg) if they were not emitted by the build.
+for extra in manifest.toml icon.png icon.jpg; do
+  if [ -f "$extra" ] && [ ! -f "$SRC_DIR/$extra" ]; then
+    [ "$VERBOSE" = true ] && echo "  + $extra (from project root)"
+    cp "$extra" "$SRC_DIR/"
+  fi
+done
+
+# webxdc loads files from a local path, so root-absolute asset URLs (/assets/...)
+# must become relative (./assets/...).
+node - "$SRC_DIR" << 'EOF'
+const fs = require('fs');
+const path = require('path');
+const srcDir = process.argv[2];
+const indexPath = path.join(srcDir, 'index.html');
+if (fs.existsSync(indexPath)) {
+  let html = fs.readFileSync(indexPath, 'utf8');
+  html = html.replace(/(src|href)="\/(?!\/)/g, '$1="./');
+  fs.writeFileSync(indexPath, html, 'utf8');
+}
+EOF
 
 # Clean up macOS junk / AI studio leftovers
 rm -rf "$SRC_DIR/assets/.aistudio" "$SRC_DIR"/**/.DS_Store 2>/dev/null || true
